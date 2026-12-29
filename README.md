@@ -59,14 +59,15 @@ unmute the microphone, open Settings, or exit MuteGuard.
 
 ## Microphone effects
 
-Choose **Enable effects** for the selected microphone, then enable the modules
-you need. Each module has editable values and up/down buttons that change
-the actual processing order. Reopen recording apps after changing the chain.
-Existing settings are preserved; newly added modules start disabled.
+Choose **Enable automatic effects** and approve the Windows administrator
+prompt once, including when upgrading an existing activation. MuteGuard keeps
+your effect values and moves the chain to the default communications microphone
+(or the console default) at startup and when Windows changes the default. The
+microphone selector also lets you preview a different device.
 
-When updating from an older version with microphone effects already active,
-use **Disable effects**, then **Enable effects** once after installing the update. This
-reloads the updated audio component; saved effect values are retained.
+An actual change can briefly interrupt Windows Audio. Reopen recording apps
+to use the updated microphone chain. Each module has editable values and
+up/down buttons that change the processing order.
 
 Modules have separate cards with a status, value summary and expandable
 controls. **Start preview** opens the selected microphone in raw mode and
@@ -210,17 +211,16 @@ Mute hotkeys, tray controls, and the native overlay do not depend on WebView2;
 only Settings does.
 
 The x64 package also includes the experimental MuteGuard microphone APO. Open
-**Microphone effects** to select a microphone, activate the effect with an
-administrator prompt, and adjust RNNoise strength, gate, and compressor values.
-Close and reopen recording apps after activation or parameter changes. The APO
-is currently unsigned and is intended for local testing; the microphone's
-current registry state is backed up. **Deactivate MuteGuard APO** only
-disconnects MuteGuard from the microphone; it does not reconnect an older effect.
-Deactivate it before uninstalling MuteGuard.
+**Microphone effects** to enable automatic effects with one administrator
+approval. The package installs the unsigned APO and its reconnect script under
+Program Files. An on-demand Windows task runs the fixed reconnect action when
+MuteGuard detects a new default microphone. Each new attachment saves the
+previous effect and restores it when moving to another device. Choose
+**Disable effects** before uninstalling to remove the task and disconnect the APO.
 
 ## Scope
 
-MuteGuard intentionally has no microphone gain control, output/input switching,
+MuteGuard intentionally has no output/input switching,
 per-process microphone-use detection, hold actions, inactivity automation, or
 controller support.
 

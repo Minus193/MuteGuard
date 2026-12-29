@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 
-use crate::gui::controls::{ColorPicker, Select, SelectOption};
+use crate::gui::controls::{ColorPicker, Range, Select, SelectOption};
 
 pub(crate) fn render(settings: Signal<super::super::SettingsSnapshot>) -> Element {
     let snapshot = settings();
@@ -16,6 +16,8 @@ pub(crate) fn render(settings: Signal<super::super::SettingsSnapshot>) -> Elemen
             }
 
             div { class: "settings-card-grid",
+                MicrophoneLevelCard {}
+
                 section { class: "sound-card startup-card",
                     div { class: "sound-card-title startup-row",
                         div { class: "startup-copy",
@@ -93,6 +95,97 @@ pub(crate) fn render(settings: Signal<super::super::SettingsSnapshot>) -> Elemen
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[component]
+fn MicrophoneLevelCard() -> Element {
+    let mut device = use_signal(|| None::<(String, String)>);
+    let mut level = use_signal(|| None::<u8>);
+    let mut error = use_signal(String::new);
+    let mut reset = use_signal(|| 0_u64);
+    use_future(move || async move {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut registration =
+            match crate::AudioNotificationRegistration::with_notifications(move |message| {
+                let _ = sender.send(message);
+            }) {
+                Ok(registration) => registration,
+                Err(error_message) => {
+                    error.set(format!(
+                        "Could not monitor the microphone: {error_message:#}"
+                    ));
+                    return;
+                }
+            };
+        loop {
+            let current_device = registration.device_id.as_ref();
+            if device.peek().as_ref().map(|(id, _)| id) != current_device {
+                let next_device = current_device.map(|id| {
+                    let name = crate::capture_device_name(id)
+                        .unwrap_or_else(|| "Default communications microphone".to_string());
+                    (id.clone(), name)
+                });
+                device.set(next_device);
+                error.set(String::new());
+            }
+            let next_level = registration.volume.as_ref().and_then(|volume| {
+                unsafe { volume.GetMasterVolumeLevelScalar() }
+                    .ok()
+                    .map(crate::microphone_level_percent)
+            });
+            level.set(next_level);
+
+            let Some(message) = receiver.recv().await else {
+                break;
+            };
+            if message != crate::WM_AUDIO_MUTE_STATE_CHANGED {
+                registration.unregister_volume_callback();
+                let _ = registration.rebind_default_capture_volume();
+            }
+        }
+    });
+
+    rsx! {
+        section { class: "sound-card",
+            if let (Some((id, name)), Some(percent)) = (device(), level()) {
+                Range {
+                    key: "{id}-{reset()}",
+                    label: "Microphone input level".to_string(),
+                    value: percent.to_string(),
+                    min: "0".to_string(),
+                    max: "100".to_string(),
+                    step: "1".to_string(),
+                    value_suffix: "%".to_string(),
+                    onchange: move |value: String| {
+                        if let Ok(requested) = value.parse::<u8>() {
+                            match crate::set_default_microphone_level(&id, requested) {
+                                Ok(actual) => {
+                                    if Some(actual) == level() && actual != requested {
+                                        reset += 1;
+                                    }
+                                    level.set(Some(actual));
+                                    error.set(String::new());
+                                }
+                                Err(error_message) => {
+                                    reset += 1;
+                                    error.set(format!("Could not set the input level: {error_message:#}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                p { "{name}" }
+            } else {
+                h2 { "Microphone input level" }
+                if error().is_empty() {
+                    p { "Default microphone input level unavailable." }
+                }
+            }
+            if !error().is_empty() {
+                p { role: "status", "{error}" }
             }
         }
     }

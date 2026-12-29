@@ -8,12 +8,12 @@
 
 using namespace std;
 
-static HINSTANCE hModule;
+HINSTANCE apoModule;
 
 BOOL WINAPI DllMain(HINSTANCE hModule, DWORD dwReason, void* lpReserved)
 {
 	if (dwReason == DLL_PROCESS_ATTACH)
-		::hModule = hModule;
+		apoModule = hModule;
 
 	return TRUE;
 }
@@ -44,7 +44,7 @@ STDAPI DllGetClassObject(const CLSID& clsid, const IID& iid, void** ppv)
 STDAPI DllRegisterServer()
 {
 	wchar_t filename[1024];
-	DWORD length = GetModuleFileNameW(hModule, filename, sizeof(filename) / sizeof(wchar_t));
+	DWORD length = GetModuleFileNameW(apoModule, filename, sizeof(filename) / sizeof(wchar_t));
 	if (length == 0)
 		return HRESULT_FROM_WIN32(GetLastError());
 	if (length >= sizeof(filename) / sizeof(wchar_t))

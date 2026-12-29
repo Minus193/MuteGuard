@@ -180,6 +180,11 @@ fn run_entrypoint() -> Result<()> {
     set_runtime_working_directory()?;
     set_dpi_awareness();
 
+    if std::env::args().nth(1).as_deref() == Some("--enable-automatic-effects") {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+        return run_apo_test_action(true);
+    }
+
     if let Some(action) = notification_action_from_args(std::env::args().skip(1)) {
         if dispatch_notification_action(action) {
             if action == NotificationAction::ExitAll {
@@ -568,9 +573,7 @@ fn ensure_audio_notification_registration() -> bool {
 
 fn shutdown_audio_notification_registration() {
     AUDIO_NOTIFICATION_REGISTRATION.with(|registration| {
-        if let Some(registration) = registration.borrow_mut().take() {
-            registration.shutdown();
-        }
+        drop(registration.borrow_mut().take());
     });
 }
 
@@ -633,6 +636,9 @@ fn handle_capture_device_change() {
     };
     apply_startup_auto_mute();
     refresh_mute_state_after_device_change();
+    if previous_device_id != current_device_id {
+        follow_capture_device(current_device_id.as_deref());
+    }
     if !notification_binding_ready {
         let hwnd = STATE.lock().unwrap().hwnd;
         schedule_capture_device_rebind_retry(hwnd);
@@ -728,6 +734,7 @@ fn run_background_app() -> Result<()> {
         state.last_default_capture_devices = default_capture_devices().unwrap_or_default();
     }
     apply_startup_auto_mute();
+    follow_capture_device(registered_capture_device_id().as_deref());
     apply_pending_notification_action();
     let message_result = unsafe {
         let mut message = MSG::default();

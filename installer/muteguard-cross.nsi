@@ -4,6 +4,9 @@
 !ifndef APP_DIR
     !error "APP_DIR must point to the prepared portable application directory"
 !endif
+!ifndef APP_FILES
+    !define APP_FILES "${APP_DIR}/*"
+!endif
 !ifndef OUTPUT_FILE
     !error "OUTPUT_FILE must contain the installer output path"
 !endif
@@ -11,7 +14,7 @@
     !error "APP_ICON must point to muteguard.ico"
 !endif
 !ifndef VERSION
-    !define VERSION "1.6.1"
+    !define VERSION "1.6.2"
 !endif
 
 Name "MuteGuard"
@@ -111,7 +114,7 @@ appStoppedForInstall:
     RMDir "$INSTDIR\assets"
     Delete "$INSTDIR\*.md"
     SetOutPath "$INSTDIR"
-    File /r /x "*.md" "${APP_DIR}/*"
+    File /r /x "*.md" "${APP_FILES}"
 
     WriteUninstaller "$INSTDIR\uninstall.exe"
     CreateDirectory "$SMPROGRAMS\MuteGuard"
@@ -145,8 +148,11 @@ appStoppedForInstall:
 SectionEnd
 
 Section "Uninstall"
+    IfFileExists "$PROGRAMFILES64\MuteGuard Audio\follow.sid" activeMicrophoneEffect
+    IfFileExists "$PROGRAMFILES64\MuteGuard Audio\endpoint-*.json" activeMicrophoneEffect
     ReadEnvStr $0 "ProgramData"
     IfFileExists "$0\MuteGuard\APO-test\live-test-state.json" 0 noActiveMicrophoneEffect
+activeMicrophoneEffect:
     MessageBox MB_OK|MB_ICONSTOP \
         "MuteGuard microphone effects are active. Open MuteGuard, select Microphone effects, and deactivate the APO before uninstalling."
     Abort

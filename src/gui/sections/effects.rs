@@ -20,7 +20,6 @@ fn save_effects(
 
 fn run_apo_action(
     install: bool,
-    device_id: String,
     mut action_running: Signal<bool>,
     mut save_status: Signal<String>,
     mut effects: Signal<crate::ApoEffects>,
@@ -30,7 +29,7 @@ fn run_apo_action(
     save_status.set("Waiting for Windows administrator approval...".into());
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = sender.send(crate::run_apo_test_action(install, &device_id));
+        let _ = sender.send(crate::run_apo_test_action(install));
     });
     spawn(async move {
         let result = loop {
@@ -109,12 +108,33 @@ pub(crate) fn render() -> Element {
     let mut effects = use_signal(|| crate::read_apo_effects().unwrap_or_default());
     let save_status = use_signal(String::new);
     let action_running = use_signal(|| false);
+    use_future(move || async move {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let Ok(_registration) =
+            crate::AudioNotificationRegistration::with_notifications(move |message| {
+                if message != crate::WM_AUDIO_MUTE_STATE_CHANGED {
+                    let _ = sender.send(());
+                }
+            })
+        else {
+            return;
+        };
+        while receiver.recv().await.is_some() {
+            refresh += 1;
+        }
+    });
     let _ = refresh();
     let devices = crate::active_capture_devices();
     let selected = selected_device();
+    let default = crate::default_microphone_id();
     let selected = devices
         .iter()
         .find(|device| device.id == selected)
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|device| Some(&device.id) == default.as_ref())
+        })
         .or_else(|| devices.first());
     let status = selected
         .map(|device| crate::capture_effect_status(&device.id))
@@ -127,6 +147,7 @@ pub(crate) fn render() -> Element {
         _ => "Another audio effect is linked",
     };
     let saved_state = crate::apo_test_has_saved_state();
+    let following = crate::apo_follow_enabled();
     let can_install = crate::apo_test_assets_available();
     let options = devices
         .iter()
@@ -165,17 +186,26 @@ pub(crate) fn render() -> Element {
                     }
                     p { role: "status", "{status_label}" }
                 }
-                if saved_state || (can_install && !linked && selected.is_some()) {
-                            button {
-                                r#type: "button",
-                                class: "secondary",
-                                disabled: action_running(),
-                                onclick: {
-                                    let device_id = selected.map(|device| device.id.clone()).unwrap_or_default();
-                                    move |_| run_apo_action(!saved_state, device_id.clone(), action_running, save_status, effects, refresh)
-                                },
-                                if saved_state { "Disable effects" } else { "Enable effects" }
-                            }
+                if following {
+                    p { "Effects follow the default communications microphone." }
+                }
+                if !following && can_install && default.is_some() {
+                    button {
+                        r#type: "button",
+                        class: "secondary",
+                        disabled: action_running(),
+                        onclick: move |_| run_apo_action(true, action_running, save_status, effects, refresh),
+                        "Enable automatic effects"
+                    }
+                }
+                if saved_state {
+                    button {
+                        r#type: "button",
+                        class: "secondary",
+                        disabled: action_running(),
+                        onclick: move |_| run_apo_action(false, action_running, save_status, effects, refresh),
+                        "Disable effects"
+                    }
                 }
                 if linked && !saved_state {
                     p { "Effects are linked, but activation data is missing." }

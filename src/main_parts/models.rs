@@ -576,11 +576,22 @@ struct AudioNotificationRegistration {
 
 impl AudioNotificationRegistration {
     fn new(hwnd: HWND) -> Result<Self> {
+        let hwnd = hwnd.0 as isize;
+        Self::with_notifications(move |message| {
+            post_audio_window_message(HWND(hwnd as *mut std::ffi::c_void), message);
+        })
+    }
+
+    fn with_notifications(notify: impl Fn(u32) + Send + Sync + 'static) -> Result<Self> {
         let enumerator = audio_device_enumerator()?;
+        let notify: std::sync::Arc<dyn Fn(u32) + Send + Sync> = std::sync::Arc::new(notify);
         let endpoint_callback: IMMNotificationClient =
-            windows_core::ComObject::new(AudioDeviceNotificationSink { hwnd }).into_interface();
+            windows_core::ComObject::new(AudioDeviceNotificationSink {
+                notify: notify.clone(),
+            })
+            .into_interface();
         let volume_callback: IAudioEndpointVolumeCallback =
-            windows_core::ComObject::new(AudioEndpointVolumeSink { hwnd }).into_interface();
+            windows_core::ComObject::new(AudioEndpointVolumeSink { notify }).into_interface();
         unsafe {
             enumerator
                 .RegisterEndpointNotificationCallback(&endpoint_callback)
@@ -637,11 +648,6 @@ impl AudioNotificationRegistration {
         self.volume.is_some() && self.device_id.is_some()
     }
 
-    fn shutdown(mut self) {
-        self.unregister_volume_callback();
-        self.unregister_endpoint_callback();
-    }
-
     fn unregister_volume_callback(&mut self) {
         if let Some(volume) = self.volume.take() {
             unsafe {
@@ -665,28 +671,35 @@ impl AudioNotificationRegistration {
     }
 }
 
+impl Drop for AudioNotificationRegistration {
+    fn drop(&mut self) {
+        self.unregister_volume_callback();
+        self.unregister_endpoint_callback();
+    }
+}
+
 #[windows_core::implement(IAudioEndpointVolumeCallback)]
 struct AudioEndpointVolumeSink {
-    hwnd: HWND,
+    notify: std::sync::Arc<dyn Fn(u32) + Send + Sync>,
 }
 
 impl windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolumeCallback_Impl
     for AudioEndpointVolumeSink_Impl
 {
     fn OnNotify(&self, _notification: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
-        post_audio_window_message(self.hwnd, WM_AUDIO_MUTE_STATE_CHANGED);
+        (self.notify)(WM_AUDIO_MUTE_STATE_CHANGED);
         Ok(())
     }
 }
 
 #[windows_core::implement(IMMNotificationClient)]
 struct AudioDeviceNotificationSink {
-    hwnd: HWND,
+    notify: std::sync::Arc<dyn Fn(u32) + Send + Sync>,
 }
 
 impl AudioDeviceNotificationSink_Impl {
     fn post_rebind(&self) {
-        post_audio_window_message(self.hwnd, WM_AUDIO_ENDPOINT_CHANGED);
+        (self.notify)(WM_AUDIO_ENDPOINT_CHANGED);
     }
 }
 
@@ -717,7 +730,7 @@ impl windows::Win32::Media::Audio::IMMNotificationClient_Impl for AudioDeviceNot
         _device_id: &PCWSTR,
     ) -> windows::core::Result<()> {
         if flow == eCapture {
-            post_audio_window_message(self.hwnd, WM_DEFAULT_CAPTURE_DEVICE_CHANGED);
+            (self.notify)(WM_DEFAULT_CAPTURE_DEVICE_CHANGED);
         }
         Ok(())
     }

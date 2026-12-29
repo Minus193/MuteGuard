@@ -249,11 +249,27 @@ impl ApoEffects {
     }
 }
 
-fn apo_effects_path() -> anyhow::Result<std::path::PathBuf> {
+fn legacy_apo_directory() -> anyhow::Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(
         std::env::var_os("ProgramData").context("ProgramData is unavailable")?,
     )
-    .join("MuteGuard/APO-test/effects.ini"))
+    .join("MuteGuard/APO-test"))
+}
+
+fn managed_apo_directory() -> anyhow::Result<std::path::PathBuf> {
+    Ok(std::path::PathBuf::from(
+        std::env::var_os("ProgramFiles").context("ProgramFiles is unavailable")?,
+    )
+    .join("MuteGuard Audio"))
+}
+
+fn apo_effects_path() -> anyhow::Result<std::path::PathBuf> {
+    let current = managed_apo_directory()?.join("effects.ini");
+    if current.is_file() {
+        Ok(current)
+    } else {
+        Ok(legacy_apo_directory()?.join("effects.ini"))
+    }
 }
 
 pub(crate) fn read_apo_effects() -> anyhow::Result<ApoEffects> {
@@ -416,10 +432,65 @@ pub(crate) fn apo_test_assets_available() -> bool {
 }
 
 pub(crate) fn apo_test_has_saved_state() -> bool {
-    apo_effects_path().is_ok_and(|path| path.with_file_name("live-test-state.json").is_file())
+    apo_follow_enabled()
+        || managed_apo_directory().is_ok_and(|dir| {
+            std::fs::read_dir(dir).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with("endpoint-") && name.ends_with(".json")
+                })
+            })
+        })
+        || legacy_apo_directory().is_ok_and(|dir| dir.join("live-test-state.json").is_file())
 }
 
-pub(crate) fn run_apo_test_action(install: bool, device_id: &str) -> anyhow::Result<()> {
+pub(crate) fn apo_follow_enabled() -> bool {
+    managed_apo_directory().is_ok_and(|dir| dir.join("follow.sid").is_file())
+}
+
+pub(crate) fn default_microphone_id() -> Option<String> {
+    let enumerator = audio_device_enumerator().ok()?;
+    let device = unsafe { capture_device(&enumerator) }.ok()?;
+    unsafe { endpoint_device_id(&device).ok() }
+}
+
+fn follow_capture_device(device_id: Option<&str>) {
+    use std::io::Write;
+
+    use windows::{
+        Win32::System::TaskScheduler::{ITaskService, TaskScheduler},
+        core::{BSTR, VARIANT},
+    };
+
+    let Some(guid) = device_id.and_then(capture_endpoint_guid) else {
+        return;
+    };
+    if !apo_follow_enabled() {
+        return;
+    }
+    let result = (|| -> Result<()> {
+        let request = managed_apo_directory()?.join("requested-endpoint.txt");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(request)?
+            .write_all(guid.as_bytes())?;
+        unsafe {
+            let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_ALL)?;
+            let empty = VARIANT::default();
+            service.Connect(&empty, &empty, &empty, &empty)?;
+            let folder = service.GetFolder(&BSTR::from("\\"))?;
+            let task = folder.GetTask(&BSTR::from("MuteGuard Microphone Effects"))?;
+            task.Run(&empty)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        report_runtime_error("MuteGuard could not reconnect microphone effects", format!("{error:#}"));
+    }
+}
+
+pub(crate) fn run_apo_test_action(install: bool) -> anyhow::Result<()> {
     use windows::Win32::{
         Foundation::WAIT_OBJECT_0,
         System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
@@ -444,14 +515,30 @@ pub(crate) fn run_apo_test_action(install: bool, device_id: &str) -> anyhow::Res
     }
     let action = if install { "Install" } else { "Restore" };
     let endpoint_argument = if install {
+        use std::{os::windows::process::CommandExt, process::Command};
+
+        let device_id = default_microphone_id().context("default microphone is unavailable")?;
         let guid =
-            capture_endpoint_guid(device_id).context("microphone endpoint ID is unavailable")?;
-        format!(" -EndpointGuid \"{guid}\"")
+            capture_endpoint_guid(&device_id).context("microphone endpoint ID is unavailable")?;
+        let system_root = std::env::var_os("SystemRoot").context("SystemRoot is unavailable")?;
+        let user = Command::new(std::path::PathBuf::from(system_root).join("System32/whoami.exe"))
+            .args(["/user", "/fo", "csv", "/nh"])
+            .creation_flags(0x0800_0000)
+            .output()
+            .context("read interactive user SID")?;
+        let output = String::from_utf8_lossy(&user.stdout);
+        let sid = output.trim().rsplit(',').next().unwrap_or("").trim_matches('"');
+        anyhow::ensure!(
+            user.status.success() && sid.starts_with("S-1-")
+                && sid[4..].bytes().all(|byte| byte.is_ascii_digit() || byte == b'-'),
+            "could not identify the interactive Windows user"
+        );
+        format!(" -EndpointGuid \"{guid}\" -OwnerSid \"{sid}\"")
     } else {
         String::new()
     };
     let arguments = wide(&format!(
-        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\" -Action {action}{endpoint_argument}",
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\" -Action {action}{endpoint_argument}",
         script.display()
     ));
     let mut info = SHELLEXECUTEINFOW {
@@ -653,6 +740,25 @@ fn capture_volume() -> Result<IAudioEndpointVolume> {
     }
 }
 
+fn microphone_level_percent(level: f32) -> u8 {
+    (level.clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
+fn set_default_microphone_level(device_id: &str, percent: u8) -> Result<u8> {
+    anyhow::ensure!(percent <= 100, "microphone input level out of range");
+    let enumerator = audio_device_enumerator()?;
+    let device = unsafe { capture_device(&enumerator)? };
+    anyhow::ensure!(
+        unsafe { endpoint_device_id(&device)? } == device_id,
+        "the default microphone changed"
+    );
+    unsafe {
+        let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
+        volume.SetMasterVolumeLevelScalar(f32::from(percent) / 100.0, null())?;
+        Ok(microphone_level_percent(volume.GetMasterVolumeLevelScalar()?))
+    }
+}
+
 fn capture_volume_for_target(target: Option<&str>) -> Result<IAudioEndpointVolume> {
     let Some(device_id) = target else {
         return capture_volume();
@@ -726,6 +832,12 @@ fn set_all_capture_devices_mute(muted: bool) -> Result<()> {
 
 #[cfg(test)]
 mod mute_action_tests {
+    #[test]
+    fn microphone_level_rounds_to_the_nearest_percent() {
+        assert_eq!(super::microphone_level_percent(0.0), 0);
+        assert_eq!(super::microphone_level_percent(0.716), 72);
+        assert_eq!(super::microphone_level_percent(1.0), 100);
+    }
     use super::*;
 
     #[test]

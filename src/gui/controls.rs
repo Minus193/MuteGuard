@@ -408,6 +408,7 @@ pub fn Range(
     #[props(default)] value_decimals: u8,
 ) -> Element {
     let mut live_value = use_signal(|| value.clone());
+    use_effect(use_reactive(&value, move |value| live_value.set(value)));
     let current_value = live_value();
     let numeric_value = current_value.parse::<f64>().unwrap_or_default();
     let minimum = min.parse::<f64>().unwrap_or_default();

@@ -6,6 +6,18 @@
 
 using namespace std;
 
+extern HINSTANCE apoModule;
+
+static bool InstalledAudioPath(wchar_t (&path)[MAX_PATH], const wchar_t* name)
+{
+	const DWORD length = GetModuleFileNameW(apoModule, path, MAX_PATH);
+	if (!length || length >= MAX_PATH)
+		return false;
+	wchar_t* filename = wcsrchr(path, L'\\');
+	return filename && wcscpy_s(filename + 1, MAX_PATH - (filename + 1 - path), name) == 0 &&
+		GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
 static void TraceApo(const char* stage, HRESULT result, LONG buffers = 0)
 {
 	wchar_t path[MAX_PATH] = {};
@@ -142,9 +154,13 @@ HRESULT MuteGuardAPO::LockForProcess(UINT32 u32NumInputConnections,
 	channelCount = outFormat.dwSamplesPerFrame;
 	effects = Effects{};
 	wchar_t configPath[MAX_PATH] = {};
-	const DWORD pathLength = GetEnvironmentVariableW(L"ProgramData", configPath, MAX_PATH);
-	if (pathLength > 0 && pathLength < MAX_PATH &&
-		wcscat_s(configPath, L"\\MuteGuard\\APO-test\\effects.ini") == 0) {
+	bool configAvailable = InstalledAudioPath(configPath, L"effects.ini");
+	if (!configAvailable) {
+		const DWORD pathLength = GetEnvironmentVariableW(L"ProgramData", configPath, MAX_PATH);
+		configAvailable = pathLength > 0 && pathLength < MAX_PATH &&
+			wcscat_s(configPath, L"\\MuteGuard\\APO-test\\effects.ini") == 0;
+	}
+	if (configAvailable) {
 		effects.highPass = GetPrivateProfileIntW(L"Effects", L"HighPass", 0, configPath) == 1;
 		effects.gate = GetPrivateProfileIntW(L"Effects", L"Gate", 0, configPath) == 1;
 		effects.expander = GetPrivateProfileIntW(L"Effects", L"Expander", 0, configPath) == 1;
