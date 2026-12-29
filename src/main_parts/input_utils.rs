@@ -1,4 +1,5 @@
 fn cleanup() {
+    EFFECTS_MONITOR.with_borrow_mut(|monitor| *monitor = None);
     shutdown_audio_notification_registration();
     native_overlay::destroy();
     remove_tray_icon();

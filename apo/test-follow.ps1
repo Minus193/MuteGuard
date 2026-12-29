@@ -61,6 +61,24 @@ try {
     Assert (($registry['A'].Values.modes -join '') -eq 'vendor-mode') 'Original modes were not restored.'
     Assert ($registry['B'].Values.effect -eq $apoClsid) 'Replacement lost the MuteGuard effect.'
 
+    $registry['B'].Values.effect = 'new-vendor'
+    $registry['B'].Values.modes = [string[]]@('new-mode')
+    $rejectedAutomaticRepair = $false
+    try { [void](Add-Binding 'B') } catch { $rejectedAutomaticRepair = $true }
+    Assert $rejectedAutomaticRepair 'An automatic reconnect overwrote external changes.'
+    Assert ($registry['B'].Values.effect -eq 'new-vendor') 'An automatic reconnect changed the vendor effect.'
+    Assert (Add-Binding 'B' $true) 'Could not restore the effect after an explicit request.'
+    Remove-OtherBindings ''
+    Assert ($registry['B'].Values.effect -eq 'new-vendor') 'Repair lost the replacement vendor effect.'
+    Assert (($registry['B'].Values.modes -join '') -eq 'new-mode') 'Repair lost the replacement processing modes.'
+
+    Assert (Add-Binding 'B') 'Could not attach before replacing only the effect.'
+    $registry['B'].Values.effect = 'vendor-with-unchanged-modes'
+    Assert (Add-Binding 'B' $true) 'Could not repair with unchanged processing modes.'
+    Remove-OtherBindings ''
+    Assert (($registry['B'].Values.modes -join '') -eq 'new-mode') 'Repair retained a mode originally added by MuteGuard.'
+
+    Assert (Add-Binding 'B') 'Could not reattach before testing disappearance.'
     $endpoints.Remove('B')
     Remove-OtherBindings ''
     Assert (-not (Test-Path -LiteralPath (Join-Path $installDirectory 'endpoint-B.json'))) 'Disappeared endpoint left stale state.'

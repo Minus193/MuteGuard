@@ -182,7 +182,8 @@ fn run_entrypoint() -> Result<()> {
 
     if std::env::args().nth(1).as_deref() == Some("--enable-automatic-effects") {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
-        return run_apo_test_action(true);
+        let device_id = default_microphone_id().context("default microphone is unavailable")?;
+        return run_apo_test_action(ApoAction::Install(device_id));
     }
 
     if let Some(action) = notification_action_from_args(std::env::args().skip(1)) {
@@ -636,6 +637,7 @@ fn handle_capture_device_change() {
     };
     apply_startup_auto_mute();
     refresh_mute_state_after_device_change();
+    monitor_default_microphone_effects(current_device_id.as_deref());
     if previous_device_id != current_device_id {
         follow_capture_device(current_device_id.as_deref());
     }
@@ -734,7 +736,9 @@ fn run_background_app() -> Result<()> {
         state.last_default_capture_devices = default_capture_devices().unwrap_or_default();
     }
     apply_startup_auto_mute();
-    follow_capture_device(registered_capture_device_id().as_deref());
+    let device_id = registered_capture_device_id();
+    monitor_default_microphone_effects(device_id.as_deref());
+    follow_capture_device(device_id.as_deref());
     apply_pending_notification_action();
     let message_result = unsafe {
         let mut message = MSG::default();

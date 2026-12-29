@@ -69,6 +69,12 @@ An actual change can briefly interrupt Windows Audio. Reopen recording apps
 to use the updated microphone chain. Each module has editable values and
 up/down buttons that change the processing order.
 
+MuteGuard notifies you if its effect is disconnected, Windows audio
+enhancements are turned off, or a different enhancement profile is selected
+on the managed microphone. Click the notification to open that microphone's
+Windows properties. **Microphone effects** shows the last detected change
+and the appropriate recovery action.
+
 Modules have separate cards with a status, value summary and expandable
 controls. **Start preview** opens the selected microphone in raw mode and
 compares its input spectrum with the current chain, using the same MuteGuard

@@ -119,6 +119,7 @@ include!("main_parts/tray.rs");
 include!("main_parts/hotkeys_mute.rs");
 include!("main_parts/overlay_runtime.rs");
 include!("main_parts/audio.rs");
+include!("main_parts/effects_monitor.rs");
 include!("main_parts/runtime_config.rs");
 include!("main_parts/sound_feedback.rs");
 include!("main_parts/update_checker.rs");

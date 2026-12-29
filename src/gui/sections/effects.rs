@@ -19,7 +19,7 @@ fn save_effects(
 }
 
 fn run_apo_action(
-    install: bool,
+    action: crate::ApoAction,
     mut action_running: Signal<bool>,
     mut save_status: Signal<String>,
     mut effects: Signal<crate::ApoEffects>,
@@ -29,7 +29,7 @@ fn run_apo_action(
     save_status.set("Waiting for Windows administrator approval...".into());
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = sender.send(crate::run_apo_test_action(install));
+        let _ = sender.send(crate::run_apo_test_action(action));
     });
     spawn(async move {
         let result = loop {
@@ -110,18 +110,38 @@ pub(crate) fn render() -> Element {
     let action_running = use_signal(|| false);
     use_future(move || async move {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let endpoint_sender = sender.clone();
         let Ok(_registration) =
             crate::AudioNotificationRegistration::with_notifications(move |message| {
                 if message != crate::WM_AUDIO_MUTE_STATE_CHANGED {
-                    let _ = sender.send(());
+                    let _ = endpoint_sender.send(());
                 }
             })
         else {
             return;
         };
-        while receiver.recv().await.is_some() {
+        let mut current_device = None;
+        let mut watch = None;
+        loop {
+            let device = crate::default_microphone_id();
+            if device != current_device {
+                watch = device.as_ref().and_then(|id| {
+                    let sender = sender.clone();
+                    crate::EffectsRegistryWatch::new(id, move || {
+                        let _ = sender.send(());
+                    })
+                    .ok()
+                });
+                current_device = device;
+            }
             refresh += 1;
+            if receiver.recv().await.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            while receiver.try_recv().is_ok() {}
         }
+        drop(watch);
     });
     let _ = refresh();
     let devices = crate::active_capture_devices();
@@ -139,7 +159,9 @@ pub(crate) fn render() -> Element {
     let status = selected
         .map(|device| crate::capture_effect_status(&device.id))
         .unwrap_or_default();
-    let linked = status == "MuteGuard APO active";
+    let issue = selected.and_then(|device| crate::microphone_effect_issue(&device.id));
+    let notice = selected.and_then(|device| crate::microphone_effect_notice(&device.id));
+    let linked = status == "MuteGuard APO active" && issue.is_none();
     let status_label = match status.as_str() {
         "MuteGuard APO active" => "Effects enabled",
         "Stream effect unavailable" => "Effects not enabled",
@@ -184,17 +206,58 @@ pub(crate) fn render() -> Element {
                         searchable: true,
                         onchange: move |id: String| selected_device.set(id),
                     }
-                    p { role: "status", "{status_label}" }
+                    if issue.is_none() {
+                        p { role: "status", "{status_label}" }
+                    }
+                }
+                if let Some(issue) = issue {
+                    p { role: "status", "{issue.message()}" }
+                    if let Some(device) = selected.filter(|device| Some(&device.id) == default.as_ref()) {
+                        if issue == crate::MicrophoneEffectIssue::Disconnected {
+                            button {
+                                r#type: "button",
+                                class: "secondary",
+                                disabled: action_running(),
+                                onclick: {
+                                    let id = device.id.clone();
+                                    move |_| run_apo_action(crate::ApoAction::Repair(id.clone()), action_running, save_status, effects, refresh)
+                                },
+                                "Restore MuteGuard effects"
+                            }
+                        } else {
+                            p { "Select Device Default Effects under Audio enhancements in the microphone properties." }
+                            button {
+                                r#type: "button",
+                                class: "secondary",
+                                onclick: {
+                                    let id = device.id.clone();
+                                    move |_| {
+                                        if let Err(error) = crate::open_windows_microphone_properties(&id) {
+                                            let mut save_status = save_status;
+                                            save_status.set(format!("Could not open microphone properties: {error:#}"));
+                                        }
+                                    }
+                                },
+                                "Open microphone properties"
+                            }
+                        }
+                    }
+                }
+                if let Some(notice) = notice {
+                    p {
+                        "Last detected change: {notice.time}"
+                        if issue != Some(notice.issue) { ". {notice.issue.message()}" }
+                    }
                 }
                 if following {
                     p { "Effects follow the default communications microphone." }
                 }
-                if !following && can_install && default.is_some() {
+                if let Some(id) = default.filter(|_| !following && can_install) {
                     button {
                         r#type: "button",
                         class: "secondary",
                         disabled: action_running(),
-                        onclick: move |_| run_apo_action(true, action_running, save_status, effects, refresh),
+                        onclick: move |_| run_apo_action(crate::ApoAction::Install(id.clone()), action_running, save_status, effects, refresh),
                         "Enable automatic effects"
                     }
                 }
@@ -203,7 +266,7 @@ pub(crate) fn render() -> Element {
                         r#type: "button",
                         class: "secondary",
                         disabled: action_running(),
-                        onclick: move |_| run_apo_action(false, action_running, save_status, effects, refresh),
+                        onclick: move |_| run_apo_action(crate::ApoAction::Disable, action_running, save_status, effects, refresh),
                         "Disable effects"
                     }
                 }

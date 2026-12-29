@@ -404,7 +404,7 @@ fn show_tray_notification(
 ) {
     if let Err(error) = show_app_notification(title, detail) {
         eprintln!("modern MuteGuard notification failed; using tray fallback: {error:#}");
-        show_legacy_tray_notification(title, detail, kind);
+        show_legacy_tray_notification(title, detail, kind, None);
     }
 }
 
@@ -415,7 +415,14 @@ fn show_app_notification(title: &str, detail: &str) -> Result<()> {
 fn show_update_notification(title: &str, detail: &str, launch_url: &str) {
     if let Err(error) = show_app_notification_with_launch(title, detail, launch_url) {
         eprintln!("modern MuteGuard update notification failed; using tray fallback: {error:#}");
-        show_legacy_tray_notification(title, detail, NIIF_INFO);
+        show_legacy_tray_notification(title, detail, NIIF_INFO, None);
+    }
+}
+
+fn show_microphone_effect_notification(title: &str, detail: &str, launch_url: &str) {
+    if let Err(error) = show_app_notification_with_launch(title, detail, launch_url) {
+        eprintln!("modern microphone effect notification failed; using tray fallback: {error:#}");
+        show_legacy_tray_notification(title, detail, NIIF_INFO, Some(launch_url));
     }
 }
 
@@ -463,6 +470,7 @@ fn show_legacy_tray_notification(
     title: &str,
     detail: &str,
     kind: windows::Win32::UI::Shell::NOTIFY_ICON_INFOTIP_FLAGS,
+    microphone_properties: Option<&str>,
 ) {
     if !TRAY_ICON_ADDED.load(Ordering::Relaxed) {
         return;
@@ -478,6 +486,7 @@ fn show_legacy_tray_notification(
     let notification_icon = load_app_icon();
     let previous_notification_icon = {
         let mut state = STATE.lock().unwrap();
+        state.legacy_notification_microphone_properties = microphone_properties.map(str::to_owned);
         if let Some(icon) = notification_icon {
             state.notification_tray_icon.replace(icon)
         } else {
@@ -573,6 +582,14 @@ unsafe extern "system" fn main_wnd_proc(
             match lparam.0 as u32 & 0xffff {
                 WM_LBUTTONUP | NIN_SELECT | NIN_KEYBOARD_SELECT => open_settings_window(),
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd),
+                windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK => {
+                    let uri = STATE.lock().unwrap().legacy_notification_microphone_properties.take();
+                    if let Some(uri) = uri
+                        && let Err(error) = open_windows_settings_uri(&uri)
+                    {
+                        eprintln!("could not open microphone properties: {error:#}");
+                    }
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -596,6 +613,9 @@ unsafe extern "system" fn main_wnd_proc(
             } else if wparam.0 == ID_CAPTURE_DEVICE_CHANGE_TIMER {
                 let _ = unsafe { KillTimer(hwnd, ID_CAPTURE_DEVICE_CHANGE_TIMER) };
                 handle_capture_device_change();
+            } else if wparam.0 == ID_MICROPHONE_EFFECTS_TIMER {
+                let _ = unsafe { KillTimer(hwnd, ID_MICROPHONE_EFFECTS_TIMER) };
+                check_default_microphone_effects();
             }
             LRESULT(0)
         }
@@ -617,6 +637,12 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_AUDIO_ENDPOINT_CHANGED => {
             schedule_capture_device_change(hwnd);
+            LRESULT(0)
+        }
+        WM_MICROPHONE_EFFECTS_CHANGED => {
+            if unsafe { SetTimer(hwnd, ID_MICROPHONE_EFFECTS_TIMER, 350, None) } == 0 {
+                check_default_microphone_effects();
+            }
             LRESULT(0)
         }
         WM_CONFIG_CHANGED => {

@@ -463,10 +463,11 @@ fn follow_capture_device(device_id: Option<&str>) {
         core::{BSTR, VARIANT},
     };
 
-    let Some(guid) = device_id.and_then(capture_endpoint_guid) else {
+    let Some(device_id) = device_id else { return };
+    let Some(guid) = capture_endpoint_guid(device_id) else {
         return;
     };
-    if !apo_follow_enabled() {
+    if !apo_follow_enabled() || microphone_effect_issue(device_id).is_some() {
         return;
     }
     let result = (|| -> Result<()> {
@@ -486,11 +487,20 @@ fn follow_capture_device(device_id: Option<&str>) {
         Ok(())
     })();
     if let Err(error) = result {
-        report_runtime_error("MuteGuard could not reconnect microphone effects", format!("{error:#}"));
+        report_runtime_error(
+            "MuteGuard could not reconnect microphone effects",
+            format!("{error:#}"),
+        );
     }
 }
 
-pub(crate) fn run_apo_test_action(install: bool) -> anyhow::Result<()> {
+pub(crate) enum ApoAction {
+    Install(String),
+    Disable,
+    Repair(String),
+}
+
+pub(crate) fn run_apo_test_action(action: ApoAction) -> anyhow::Result<()> {
     use windows::Win32::{
         Foundation::WAIT_OBJECT_0,
         System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
@@ -503,7 +513,7 @@ pub(crate) fn run_apo_test_action(install: bool) -> anyhow::Result<()> {
     let directory = apo_test_directory()?;
     let script = directory.join("live-test.ps1");
     anyhow::ensure!(script.is_file(), "APO test script is unavailable");
-    if install {
+    if matches!(action, ApoAction::Install(_)) {
         anyhow::ensure!(
             directory.join("x64/Release/MuteGuardAPO.dll").is_file(),
             "APO DLL is unavailable"
@@ -513,29 +523,46 @@ pub(crate) fn run_apo_test_action(install: bool) -> anyhow::Result<()> {
             "RNNoise model is unavailable"
         );
     }
-    let action = if install { "Install" } else { "Restore" };
-    let endpoint_argument = if install {
-        use std::{os::windows::process::CommandExt, process::Command};
+    let (action, endpoint_argument) = match action {
+        ApoAction::Install(device_id) => {
+            use std::{os::windows::process::CommandExt, process::Command};
 
-        let device_id = default_microphone_id().context("default microphone is unavailable")?;
-        let guid =
-            capture_endpoint_guid(&device_id).context("microphone endpoint ID is unavailable")?;
-        let system_root = std::env::var_os("SystemRoot").context("SystemRoot is unavailable")?;
-        let user = Command::new(std::path::PathBuf::from(system_root).join("System32/whoami.exe"))
-            .args(["/user", "/fo", "csv", "/nh"])
-            .creation_flags(0x0800_0000)
-            .output()
-            .context("read interactive user SID")?;
-        let output = String::from_utf8_lossy(&user.stdout);
-        let sid = output.trim().rsplit(',').next().unwrap_or("").trim_matches('"');
-        anyhow::ensure!(
-            user.status.success() && sid.starts_with("S-1-")
-                && sid[4..].bytes().all(|byte| byte.is_ascii_digit() || byte == b'-'),
-            "could not identify the interactive Windows user"
-        );
-        format!(" -EndpointGuid \"{guid}\" -OwnerSid \"{sid}\"")
-    } else {
-        String::new()
+            let guid = capture_endpoint_guid(&device_id)
+                .context("microphone endpoint ID is unavailable")?;
+            let system_root =
+                std::env::var_os("SystemRoot").context("SystemRoot is unavailable")?;
+            let user =
+                Command::new(std::path::PathBuf::from(system_root).join("System32/whoami.exe"))
+                    .args(["/user", "/fo", "csv", "/nh"])
+                    .creation_flags(0x0800_0000)
+                    .output()
+                    .context("read interactive user SID")?;
+            let output = String::from_utf8_lossy(&user.stdout);
+            let sid = output
+                .trim()
+                .rsplit(',')
+                .next()
+                .unwrap_or("")
+                .trim_matches('"');
+            anyhow::ensure!(
+                user.status.success()
+                    && sid.starts_with("S-1-")
+                    && sid[4..]
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || byte == b'-'),
+                "could not identify the interactive Windows user"
+            );
+            (
+                "Install",
+                format!(" -EndpointGuid \"{guid}\" -OwnerSid \"{sid}\""),
+            )
+        }
+        ApoAction::Disable => ("Restore", String::new()),
+        ApoAction::Repair(device_id) => {
+            let guid = capture_endpoint_guid(&device_id)
+                .context("microphone endpoint ID is unavailable")?;
+            ("Repair", format!(" -EndpointGuid \"{guid}\""))
+        }
     };
     let arguments = wide(&format!(
         "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\" -Action {action}{endpoint_argument}",
@@ -576,10 +603,20 @@ pub(crate) fn capture_effect_status(device_id: &str) -> String {
     let Some(guid) = capture_endpoint_guid(device_id) else {
         return "Endpoint ID unavailable".to_string();
     };
-    let key = wide(&format!(
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{guid}\FxProperties"
-    ));
-    let value_name = wide("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5");
+    let key = wide(&format!(r"{CAPTURE_REGISTRY_PATH}\{guid}\FxProperties"));
+    let Some(clsid) = registry_effect_string(&key, "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5")
+    else {
+        return "Stream effect unavailable".to_string();
+    };
+    if clsid.eq_ignore_ascii_case(MUTEGUARD_APO_CLSID) {
+        "MuteGuard APO active".to_string()
+    } else {
+        format!("Other stream effect: {clsid}")
+    }
+}
+
+fn registry_effect_string(key: &[u16], value_name: &str) -> Option<String> {
+    let value_name = wide(value_name);
     let mut value = [0_u16; 64];
     let mut bytes = (value.len() * size_of::<u16>()) as u32;
     let status = unsafe {
@@ -593,27 +630,22 @@ pub(crate) fn capture_effect_status(device_id: &str) -> String {
             Some(&mut bytes),
         )
     };
-    if status != ERROR_SUCCESS {
-        return "Stream effect unavailable".to_string();
-    }
-    let clsid = wide_buf_to_string(&value);
-    if clsid.eq_ignore_ascii_case(MUTEGUARD_APO_CLSID) {
-        "MuteGuard APO active".to_string()
-    } else {
-        format!("Other stream effect: {clsid}")
-    }
+    (status == ERROR_SUCCESS).then(|| wide_buf_to_string(&value))
 }
 
 fn capture_endpoint_guid(device_id: &str) -> Option<&str> {
     let start = device_id.rfind(".{")? + 1;
     let guid = device_id.get(start..)?;
-    (guid.len() == 38
+    valid_braced_guid(guid).then_some(guid)
+}
+
+fn valid_braced_guid(guid: &str) -> bool {
+    guid.len() == 38
         && guid.starts_with('{')
         && guid.ends_with('}')
         && guid[1..37]
             .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-'))
-    .then_some(guid)
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
 }
 
 #[cfg(test)]
@@ -755,7 +787,9 @@ fn set_default_microphone_level(device_id: &str, percent: u8) -> Result<u8> {
     unsafe {
         let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
         volume.SetMasterVolumeLevelScalar(f32::from(percent) / 100.0, null())?;
-        Ok(microphone_level_percent(volume.GetMasterVolumeLevelScalar()?))
+        Ok(microphone_level_percent(
+            volume.GetMasterVolumeLevelScalar()?,
+        ))
     }
 }
 

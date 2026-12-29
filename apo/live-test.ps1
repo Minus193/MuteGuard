@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('Install', 'Status', 'Restore', 'Rebind')]
+    [ValidateSet('Install', 'Status', 'Restore', 'Rebind', 'Repair')]
     [string]$Action,
     [string]$EndpointGuid = '',
     [string]$OwnerSid = ''
@@ -162,7 +162,7 @@ function Update-AudioIfNeeded {
     }
 }
 
-function Add-Binding([string]$guid) {
+function Add-Binding([string]$guid, [bool]$repair = $false) {
     $endpoint = Open-Endpoint $guid
     if ($null -eq $endpoint -or $endpoint.GetValue('DeviceState') -ne 1) {
         # The default may have changed again while this request was queued.
@@ -178,20 +178,39 @@ function Add-Binding([string]$guid) {
     if ($null -ne $modes -and $fx.GetValueKind($modeProperty) -ne 'MultiString') {
         throw 'The microphone has an unsupported processing modes property.'
     }
-    if (-not (Test-Path -LiteralPath $journal)) {
+    $hasJournal = Test-Path -LiteralPath $journal
+    if ($hasJournal) { $record = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json }
+    if (-not $hasJournal -or ($repair -and $current -ne $apoClsid)) {
         if ($current -eq $apoClsid) { throw 'The microphone has an unmanaged MuteGuard effect.' }
-        $record = [pscustomobject]@{
-            EndpointGuid = $guid
-            HadOriginalEffect = $null -ne $current
-            OriginalEffect = $current
-            HadOriginalModes = $null -ne $modes
-            OriginalModes = @($modes | ForEach-Object { if ($null -ne $_) { [string]$_ } })
-            AddedDefaultMode = $defaultMode -notin $modes
+        $keepOriginalModes = $false
+        if ($hasJournal) {
+            $savedModes = @($record.OriginalModes | Where-Object { $null -ne $_ })
+            if ($record.AddedDefaultMode) { $savedModes += $defaultMode }
+            $keepOriginalModes = ($modes -join '|') -eq ($savedModes -join '|')
+        } else {
+            $record = [pscustomobject]@{
+                EndpointGuid = $guid
+                HadOriginalEffect = $false
+                OriginalEffect = $null
+                HadOriginalModes = $false
+                OriginalModes = @()
+                AddedDefaultMode = $false
+            }
+        }
+        $record.HadOriginalEffect = $null -ne $current
+        $record.OriginalEffect = $current
+        if (-not $keepOriginalModes) {
+            $record.HadOriginalModes = $null -ne $modes
+            $record.OriginalModes = @($modes | ForEach-Object { if ($null -ne $_) { [string]$_ } })
+            $record.AddedDefaultMode = $defaultMode -notin $modes
         }
         $record | ConvertTo-Json | Set-Content -LiteralPath "$journal.tmp" -Encoding UTF8
-        Move-Item -LiteralPath "$journal.tmp" -Destination $journal
-    } else {
-        $record = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
+        if ($hasJournal) {
+            # Keep the effects changed by Windows or another app as the new restore point.
+            [IO.File]::Replace("$journal.tmp", $journal, "$journal.previous")
+        } else {
+            Move-Item -LiteralPath "$journal.tmp" -Destination $journal
+        }
     }
     if ($current -ne $apoClsid -and $current -ne $record.OriginalEffect) {
         throw 'The microphone effect changed after MuteGuard configured it.'
@@ -317,6 +336,17 @@ try {
             }
             if (Add-Binding $guid) { Remove-OtherBindings $guid }
         }
+        Update-AudioIfNeeded
+        exit 0
+    }
+
+    if ($Action -eq 'Repair') {
+        $null = Open-Endpoint $EndpointGuid
+        $journal = Join-Path $installDirectory "endpoint-$EndpointGuid.json"
+        if (-not (Test-Path -LiteralPath $ownerPath) -or -not (Test-Path -LiteralPath $journal)) {
+            throw 'The microphone no longer has a managed MuteGuard effect.'
+        }
+        if (-not (Add-Binding $EndpointGuid $true)) { throw 'The microphone is no longer available.' }
         Update-AudioIfNeeded
         exit 0
     }
